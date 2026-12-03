@@ -51,8 +51,6 @@ def predict_media(
     analyzer: PoseAnalyzer,
     path: Path,
     min_visibility: float,
-    head_threshold: float,
-    trunk_threshold: float,
     video_stride: int,
 ) -> str:
     predictions: list[str] = []
@@ -60,8 +58,6 @@ def predict_media(
         result = analyzer.analyze(
             frame,
             min_visibility=min_visibility,
-            head_angle_threshold=head_threshold,
-            trunk_angle_threshold=trunk_threshold,
         )
         predictions.append(result.category)
     if not predictions:
@@ -108,8 +104,6 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, help="Caminho opcional do relatório JSON")
     parser.add_argument("--min-visibility", type=float, default=0.65)
-    parser.add_argument("--head-threshold", type=float, default=20.0)
-    parser.add_argument("--trunk-threshold", type=float, default=15.0)
     parser.add_argument(
         "--video-stride",
         type=int,
@@ -135,8 +129,6 @@ def main() -> None:
                 analyzer,
                 path,
                 args.min_visibility,
-                args.head_threshold,
-                args.trunk_threshold,
                 args.video_stride,
             )
             for path, _ in labeled_media

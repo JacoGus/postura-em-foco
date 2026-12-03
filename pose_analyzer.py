@@ -3,43 +3,85 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
+from io import BytesIO
+from math import isfinite
 from pathlib import Path
+import re
+from statistics import mean, pstdev
+from time import monotonic
 from typing import Optional
 
 import cv2
 import mediapipe as mp
 import numpy as np
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.worksheet.worksheet import Worksheet
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
 class PostureCategory(str, Enum):
-    """Categorias visuais estáveis para a interface e para avaliação."""
+    """Níveis educativos de classificação postural."""
 
     ALIGNED = "alignment"
-    HEAD_TILT = "head_tilt"
-    TRUNK_TILT = "trunk_tilt"
+    MODERATE_TILT = "moderate_tilt"
+    SEVERE_TILT = "severe_tilt"
     INCONCLUSIVE = "inconclusive"
 
 
+MIN_VISIBILITY_THRESHOLD = 0.65
+HEAD_GOOD_MAX_DEGREES = 15.0
+HEAD_MODERATE_MAX_DEGREES = 25.0
+TRUNK_GOOD_MAX_DEGREES = 10.0
+TRUNK_MODERATE_MAX_DEGREES = 20.0
+
 CATEGORY_LABELS = {
     PostureCategory.ALIGNED.value: "Alinhamento dentro da referência",
-    PostureCategory.HEAD_TILT.value: "Inclinação aparente da cabeça",
-    PostureCategory.TRUNK_TILT.value: "Inclinação aparente do tronco",
+    PostureCategory.MODERATE_TILT.value: "Inclinação moderada",
+    PostureCategory.SEVERE_TILT.value: "Inclinação acentuada",
     PostureCategory.INCONCLUSIVE.value: "Detecção inconclusiva",
 }
 
 CATEGORY_COLORS = {
     PostureCategory.ALIGNED.value: (50, 180, 50),
-    PostureCategory.HEAD_TILT.value: (0, 165, 255),
-    PostureCategory.TRUNK_TILT.value: (40, 40, 220),
+    PostureCategory.MODERATE_TILT.value: (0, 165, 255),
+    PostureCategory.SEVERE_TILT.value: (40, 40, 220),
     PostureCategory.INCONCLUSIVE.value: (150, 150, 150),
 }
 
 LOW_VISIBILITY_MESSAGE = (
     "Detecção Inconclusiva (ajuste a iluminação, roupa ou enquadramento)"
 )
+
+
+def classify_posture(
+    head_angle: Optional[float],
+    trunk_angle: Optional[float],
+    visibility: Optional[float],
+    min_visibility: float = MIN_VISIBILITY_THRESHOLD,
+) -> str:
+    """Classifica pelos limites publicados neste MVP, considerando o pior ângulo."""
+    if (
+        visibility is None
+        or visibility < min_visibility
+        or head_angle is None
+        or trunk_angle is None
+    ):
+        return PostureCategory.INCONCLUSIVE.value
+    if (
+        head_angle > HEAD_MODERATE_MAX_DEGREES
+        or trunk_angle > TRUNK_MODERATE_MAX_DEGREES
+    ):
+        return PostureCategory.SEVERE_TILT.value
+    if (
+        head_angle > HEAD_GOOD_MAX_DEGREES
+        or trunk_angle > TRUNK_GOOD_MAX_DEGREES
+    ):
+        return PostureCategory.MODERATE_TILT.value
+    return PostureCategory.ALIGNED.value
 
 
 @dataclass(frozen=True)
@@ -56,6 +98,193 @@ class AnalysisResult:
     ear: Optional[tuple[int, int]] = None
     shoulder: Optional[tuple[int, int]] = None
     hip: Optional[tuple[int, int]] = None
+
+
+class SessionRecorder:
+    """Armazena amostras espaçadas e gera uma planilha XLSX da sessão."""
+
+    def __init__(self, participant_id: str, sampling_interval_s: float) -> None:
+        if sampling_interval_s <= 0:
+            raise ValueError("O intervalo de amostragem deve ser maior que zero.")
+        participant_id = participant_id.strip() or "Participante sem identificação"
+        if participant_id.startswith(("=", "+", "-", "@")):
+            participant_id = f"'{participant_id}"
+        self.participant_id = participant_id
+        self.sampling_interval_s = float(sampling_interval_s)
+        self.started_at = datetime.now().astimezone()
+        self._started_monotonic = monotonic()
+        self._last_sample_monotonic: Optional[float] = None
+        self._stopped_monotonic: Optional[float] = None
+        self.stopped_at: Optional[datetime] = None
+        self.records: list[dict[str, object]] = []
+
+    @property
+    def is_recording(self) -> bool:
+        return self._stopped_monotonic is None
+
+    @property
+    def sample_count(self) -> int:
+        return len(self.records)
+
+    @property
+    def file_name(self) -> str:
+        safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", self.participant_id).strip("_")
+        return (
+            f"postura_em_foco_{safe_id or 'sessao'}_"
+            f"{self.started_at.strftime('%Y%m%d_%H%M%S')}.xlsx"
+        )
+
+    def record_if_due(self, result: AnalysisResult) -> bool:
+        """Registra no máximo uma amostra por intervalo configurado."""
+        if not self.is_recording:
+            return False
+
+        now = monotonic()
+        if (
+            self._last_sample_monotonic is not None
+            and now - self._last_sample_monotonic < self.sampling_interval_s
+        ):
+            return False
+
+        self.records.append(
+            {
+                "Timestamp": datetime.now().astimezone().isoformat(
+                    timespec="milliseconds"
+                ),
+                "Tempo_Decorrido_s": round(now - self._started_monotonic, 3),
+                "Lado_Detectado": result.side or "",
+                "Visibilidade_Media": result.visibility,
+                "Angulo_Cabeca_Graus": result.head_angle,
+                "Angulo_Tronco_Graus": result.trunk_angle,
+                "Classificacao_Postura": CATEGORY_LABELS[result.category],
+                "_categoria": result.category,
+            }
+        )
+        self._last_sample_monotonic = now
+        return True
+
+    def stop(self) -> None:
+        if self.is_recording:
+            self._stopped_monotonic = monotonic()
+            self.stopped_at = datetime.now().astimezone()
+
+    def to_xlsx(self) -> bytes:
+        if self.is_recording or self._stopped_monotonic is None:
+            raise RuntimeError("Encerre a gravação antes de gerar o arquivo XLSX.")
+
+        workbook = Workbook()
+        raw_sheet = workbook.active
+        raw_sheet.title = "Dados_Brutos"
+        headers = [
+            "Timestamp",
+            "Tempo_Decorrido_s",
+            "Lado_Detectado",
+            "Visibilidade_Media",
+            "Angulo_Cabeca_Graus",
+            "Angulo_Tronco_Graus",
+            "Classificacao_Postura",
+        ]
+        raw_sheet.append(headers)
+        for record in self.records:
+            raw_sheet.append([record[header] for header in headers])
+        self._format_sheet(raw_sheet, header_row=1)
+        raw_sheet.auto_filter.ref = raw_sheet.dimensions
+
+        valid_angles: list[tuple[float, float]] = []
+        for record in self.records:
+            head_angle = self._finite_float(record["Angulo_Cabeca_Graus"])
+            trunk_angle = self._finite_float(record["Angulo_Tronco_Graus"])
+            if (
+                record["_categoria"] != PostureCategory.INCONCLUSIVE.value
+                and head_angle is not None
+                and trunk_angle is not None
+            ):
+                valid_angles.append((head_angle, trunk_angle))
+        head_values = [head for head, _ in valid_angles]
+        trunk_values = [trunk for _, trunk in valid_angles]
+        total_samples = len(self.records)
+        elapsed_s = max(0.0, self._stopped_monotonic - self._started_monotonic)
+
+        summary_sheet = workbook.create_sheet("Resumo_Sessao")
+        summary_sheet.append(["Métrica", "Valor"])
+        summary_rows: list[tuple[str, object]] = [
+            ("Identificador da sessão", self.participant_id),
+            ("Início da sessão", self.started_at.isoformat(timespec="seconds")),
+            (
+                "Fim da sessão",
+                self.stopped_at.isoformat(timespec="seconds")
+                if self.stopped_at
+                else "",
+            ),
+            ("Total de amostras", total_samples),
+            ("Total de amostras válidas", len(valid_angles)),
+            ("Tempo total monitorado (s)", round(elapsed_s, 3)),
+            ("Intervalo nominal de amostragem (s)", self.sampling_interval_s),
+            (
+                "Média do ângulo da cabeça (graus)",
+                mean(head_values) if head_values else None,
+            ),
+            (
+                "Desvio padrão populacional do ângulo da cabeça (graus)",
+                pstdev(head_values) if head_values else None,
+            ),
+            (
+                "Média do ângulo do tronco (graus)",
+                mean(trunk_values) if trunk_values else None,
+            ),
+            (
+                "Desvio padrão populacional do ângulo do tronco (graus)",
+                pstdev(trunk_values) if trunk_values else None,
+            ),
+        ]
+        for category in PostureCategory:
+            category_count = sum(
+                record["_categoria"] == category.value for record in self.records
+            )
+            summary_rows.append(
+                (
+                    f"Percentual estimado do tempo - {CATEGORY_LABELS[category.value]}",
+                    category_count / total_samples if total_samples else 0,
+                )
+            )
+        for row in summary_rows:
+            summary_sheet.append(row)
+        self._format_sheet(summary_sheet, header_row=1)
+        summary_sheet.column_dimensions["A"].width = 62
+        summary_sheet.column_dimensions["B"].width = 34
+        for row in range(2, summary_sheet.max_row + 1):
+            if str(summary_sheet.cell(row, 1).value).startswith(
+                "Percentual estimado do tempo"
+            ):
+                summary_sheet.cell(row, 2).number_format = "0.0%"
+            elif "(s)" in str(summary_sheet.cell(row, 1).value):
+                summary_sheet.cell(row, 2).number_format = "0.000"
+            elif "graus)" in str(summary_sheet.cell(row, 1).value):
+                summary_sheet.cell(row, 2).number_format = "0.00"
+
+        output = BytesIO()
+        workbook.save(output)
+        return output.getvalue()
+
+    @staticmethod
+    def _format_sheet(sheet: Worksheet, header_row: int) -> None:
+        sheet.freeze_panes = f"A{header_row + 1}"
+        for cell in sheet[header_row]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="305496")
+        for column_cells in sheet.columns:
+            column_letter = column_cells[0].column_letter
+            if sheet.title == "Dados_Brutos":
+                sheet.column_dimensions[column_letter].width = min(
+                    max(max(len(str(cell.value or "")) for cell in column_cells) + 2, 16),
+                    36,
+                )
+
+    @staticmethod
+    def _finite_float(value: object) -> Optional[float]:
+        if isinstance(value, (int, float)) and isfinite(float(value)):
+            return float(value)
+        return None
 
 
 class PoseAnalyzer:
@@ -127,11 +356,9 @@ class PoseAnalyzer:
     def analyze(
         self,
         frame: np.ndarray,
-        min_visibility: float = 0.65,
-        head_angle_threshold: float = 20.0,
-        trunk_angle_threshold: float = 15.0,
+        min_visibility: float = MIN_VISIBILITY_THRESHOLD,
     ) -> AnalysisResult:
-        """Detecta pontos e classifica um frame BGR de acordo com limiares configuráveis."""
+        """Detecta landmarks e classifica um frame BGR com limites educativos fixos."""
         if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError("O frame precisa ser uma imagem BGR válida com 3 canais.")
 
@@ -172,12 +399,7 @@ class PoseAnalyzer:
             abs(ear[0] - shoulder[0]) / torso_length if torso_length > 0 else 0.0
         )
 
-        if trunk_angle > trunk_angle_threshold:
-            category = PostureCategory.TRUNK_TILT.value
-        elif head_angle > head_angle_threshold:
-            category = PostureCategory.HEAD_TILT.value
-        else:
-            category = PostureCategory.ALIGNED.value
+        category = classify_posture(head_angle, trunk_angle, visibility, min_visibility)
 
         return AnalysisResult(
             category=category,

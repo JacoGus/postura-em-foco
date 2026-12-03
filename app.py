@@ -16,8 +16,10 @@ import streamlit as st
 
 from pose_analyzer import (
     CATEGORY_LABELS,
+    MIN_VISIBILITY_THRESHOLD,
     AnalysisResult,
     PoseAnalyzer,
+    SessionRecorder,
 )
 
 
@@ -35,22 +37,9 @@ with st.sidebar:
     side_choice = st.selectbox(
         "Lado analisado", ["Automático", "Esquerdo", "Direito"], index=0
     )
-    min_visibility = st.slider(
-        "Visibilidade mínima", min_value=0.30, max_value=0.95, value=0.65, step=0.01
-    )
-    head_threshold = st.slider(
-        "Limiar de ângulo da cabeça (graus)",
-        min_value=5,
-        max_value=60,
-        value=20,
-        step=1,
-    )
-    trunk_threshold = st.slider(
-        "Limiar de ângulo do tronco (graus)",
-        min_value=5,
-        max_value=60,
-        value=15,
-        step=1,
+    st.caption(
+        "Limites educativos fixos; visibilidade mínima: "
+        f"{MIN_VISIBILITY_THRESHOLD:.2f}."
     )
 
 side = {"Automático": "auto", "Esquerdo": "left", "Direito": "right"}[side_choice]
@@ -100,43 +89,45 @@ def show_result(result: AnalysisResult) -> None:
 def analyze(
     analyzer: PoseAnalyzer, frame: np.ndarray
 ) -> tuple[AnalysisResult, np.ndarray]:
-    result = analyzer.analyze(
-        frame,
-        min_visibility=min_visibility,
-        head_angle_threshold=float(head_threshold),
-        trunk_angle_threshold=float(trunk_threshold),
-    )
+    result = analyzer.analyze(frame)
     return result, analyzer.annotate(frame, result)
 
 
+def finalize_session() -> None:
+    recorder = st.session_state.get("session_recorder")
+    if recorder is None:
+        return
+    recorder.stop()
+    st.session_state["recording_xlsx"] = recorder.to_xlsx()
+    st.session_state["recording_file_name"] = recorder.file_name
+    st.session_state["session_recorder"] = None
+
+
 @st.fragment(run_every=0.1)
-def live_camera_view(
-    capture: cv2.VideoCapture,
-    analyzer: PoseAnalyzer,
-    visibility_threshold: float,
-    head_threshold: float,
-    trunk_threshold: float,
-) -> None:
+def live_camera_view(capture: cv2.VideoCapture, analyzer: PoseAnalyzer) -> None:
     ok, frame = capture.read()
     if not ok:
+        finalize_session()
         capture.release()
         st.session_state["camera_capture"] = None
         st.error("A câmera parou de enviar frames. Inicie-a novamente.")
         return
 
-    result = analyzer.analyze(
-        frame,
-        min_visibility=visibility_threshold,
-        head_angle_threshold=head_threshold,
-        trunk_angle_threshold=trunk_threshold,
-    )
+    result = analyzer.analyze(frame)
     st.session_state["camera_frames_processed"] += 1
+    recorder = st.session_state.get("session_recorder")
+    if recorder is not None:
+        recorder.record_if_due(result)
     annotated = analyzer.annotate(frame, result)
     st.image(annotated, channels="BGR", use_container_width=True)
     st.caption(
         f"Frames capturados e analisados: "
         f"{st.session_state['camera_frames_processed']}"
     )
+    if recorder is not None:
+        st.caption(
+            f"Amostras registradas na sessão: {recorder.sample_count}"
+        )
     show_result(result)
 
 
@@ -149,6 +140,7 @@ source = st.radio(
 if source != "Webcam ao vivo":
     active_capture = st.session_state.get("camera_capture")
     if active_capture is not None:
+        finalize_session()
         active_capture.release()
         st.session_state["camera_capture"] = None
 
@@ -158,6 +150,9 @@ if source == "Webcam ao vivo":
         if "camera_capture" not in st.session_state:
             st.session_state["camera_capture"] = None
             st.session_state["camera_frames_processed"] = 0
+        st.session_state.setdefault("session_recorder", None)
+        st.session_state.setdefault("recording_xlsx", None)
+        st.session_state.setdefault("recording_file_name", None)
 
         capture = st.session_state["camera_capture"]
         if capture is None:
@@ -181,18 +176,40 @@ if source == "Webcam ao vivo":
                 "Para este modo local não é necessária permissão de câmera no navegador."
             )
         else:
+            recorder = st.session_state["session_recorder"]
+            if recorder is None:
+                participant_id = st.text_input(
+                    "Identificador da sessão/participante",
+                    value="Participante_01",
+                )
+                sampling_interval = st.selectbox(
+                    "Intervalo de amostragem",
+                    options=[0.5, 1.0],
+                    format_func=lambda value: f"{value:.1f} s",
+                )
+                if st.button("Iniciar Gravação de Sessão"):
+                    st.session_state["recording_xlsx"] = None
+                    st.session_state["recording_file_name"] = None
+                    st.session_state["session_recorder"] = SessionRecorder(
+                        participant_id, sampling_interval
+                    )
+                    st.rerun()
+            else:
+                st.success(
+                    f"Gravando sessão {recorder.participant_id} "
+                    f"a cada {recorder.sampling_interval_s:.1f} s."
+                )
+                if st.button("Parar e Salvar XLSX"):
+                    finalize_session()
+                    st.rerun()
+
             if st.button("Parar webcam"):
+                finalize_session()
                 capture.release()
                 st.session_state["camera_capture"] = None
                 st.rerun()
             else:
-                live_camera_view(
-                    capture,
-                    analyzer,
-                    min_visibility,
-                    float(head_threshold),
-                    float(trunk_threshold),
-                )
+                live_camera_view(capture, analyzer)
 else:
     uploaded = st.file_uploader(
         "Selecione uma imagem ou vídeo",
@@ -305,6 +322,14 @@ else:
                     for temporary_file in (temporary_path, output_path):
                         if temporary_file and os.path.exists(temporary_file):
                             os.unlink(temporary_file)
+
+if st.session_state.get("recording_xlsx") is not None:
+    st.download_button(
+        "Baixar planilha da sessão (.xlsx)",
+        data=st.session_state["recording_xlsx"],
+        file_name=st.session_state["recording_file_name"],
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 st.divider()
 st.info(
